@@ -53,7 +53,13 @@ import {
 	fetch_cache_url
 } from '../shared.js';
 
-import { page, updated, notify_version, update_page, set_navigation } from '#app/state/client';
+import {
+	page,
+	updated,
+	notify_version,
+	update_page as _update_page,
+	set_navigation
+} from '#app/state/client';
 import { payload } from './payload.js';
 import {
 	add_data_suffix,
@@ -266,13 +272,25 @@ export const prerender_responses = {};
 /** @type {Array<((url: URL) => boolean)>} */
 const invalidated = [];
 
-/** @type {{id: string, token: {}, promise: Promise<import('./types.js').NavigationResult>, fork: Promise<import('svelte').Fork | null> | null} | null} */
+/** @type {{id: string, token: {}, promise: Promise<import('./types.js').NavigationResult>, fork: Promise<import('svelte').Fork | null> | null, fork_hash: string | null, page_version: number} | null} */
 let load_cache = null;
 
 function discard_load_cache() {
 	void load_cache?.fork?.then((f) => f?.discard());
 	load_cache = null;
 	current_a = { element: undefined, href: undefined };
+}
+
+/**
+ * Incremented when `page` is updated. An update after a fork was created still applies once the fork is
+ * committed (it's newer than what the fork wrote), so the fork can't be used anymore
+ */
+let page_version = 0;
+
+/** @param {Partial<import('$app/state').Page>} new_page */
+function update_page(new_page) {
+	page_version += 1;
+	_update_page(new_page);
 }
 
 /**
@@ -776,7 +794,9 @@ async function _preload_data(intent) {
 			promise: load_route({ ...intent, preload }).finally(() => {
 				preload_tokens.delete(preload);
 			}),
-			fork: null
+			fork: null,
+			fork_hash: null,
+			page_version: 0
 		};
 
 		load_cache.promise.catch(discard_load_cache);
@@ -784,21 +804,31 @@ async function _preload_data(intent) {
 		if (__SVELTEKIT_FORK_PRELOADS__) {
 			const lc = load_cache;
 
-			lc.fork = lc.promise.then((result) => {
-				// if load_cache was discarded before load_cache.promise could
-				// resolve, bail rather than creating an orphan fork
-				if (lc === load_cache && result.type === 'loaded') {
-					try {
-						return fork(() => {
-							apply_navigation_result(result);
-						});
-					} catch {
-						// if it errors, it's because the experimental flag isn't enabled in Svelte
-					}
-				}
+			lc.fork = lc.promise.then(
+				(result) => {
+					// if load_cache was discarded before load_cache.promise could
+					// resolve, bail rather than creating an orphan fork
+					if (lc === load_cache && result.type === 'loaded') {
+						lc.fork_hash = result.props.page.url.hash;
+						// (the current page can be preloaded, too, in which case these are its own)
+						result.props.page.state = {};
+						result.props.page.shallow = null;
 
-				return null;
-			});
+						try {
+							const preloaded = fork(() => {
+								apply_navigation_result(result);
+							});
+							lc.page_version = page_version;
+							return preloaded;
+						} catch {
+							// if it errors, it's because the experimental flag isn't enabled in Svelte
+						}
+					}
+
+					return null;
+				},
+				() => null
+			);
 		}
 	}
 
@@ -2142,7 +2172,18 @@ async function navigate({
 	}
 
 	// also compare ids to avoid using wrong fork (e.g. a new one could've been added while navigating)
-	const load_cache_fork = intent && load_cache?.id === intent.id ? load_cache.fork : null;
+	// The fork already rendered the page with the hash it was preloaded with (which `id` doesn't include) and no state,
+	// so it can only be used for a navigation that has the same
+	const load_cache_fork =
+		intent &&
+		load_cache?.id === intent.id &&
+		load_cache.fork_hash === url.hash &&
+		load_cache.page_version === page_version &&
+		!popped?.shallow &&
+		Object.keys(state).length === 0
+			? load_cache.fork
+			: null;
+	const fork_page_version = page_version;
 	// reset preload synchronously after the history state has been set to avoid race conditions
 	if (load_cache?.fork && !load_cache_fork) {
 		// discard fork of different route
@@ -2167,11 +2208,13 @@ async function navigate({
 			? {
 					params: navigation_result.state.params,
 					route: { id: navigation_result.state.route?.id ?? null },
-					url: navigation_result.state.url
+					url
 				}
 			: /** @type {NavigationTarget} */ (nav.navigation.to);
 		current = {
 			...navigation_result.state,
+			// the data could have been preloaded for a URL with another hash
+			url,
 			nav: {
 				params: /** @type {Record<string, any>} */ (target.params),
 				route: target.route,
@@ -2188,7 +2231,13 @@ async function navigate({
 		// handlers fire while the old component's data is still valid (#14575)
 		blur_active_element(reset);
 
-		const fork = load_cache_fork && (await load_cache_fork);
+		let fork = load_cache_fork && (await load_cache_fork);
+
+		// `page` can also be updated in the meantime, e.g. by an `onNavigate` callback
+		if (fork && page_version !== fork_page_version) {
+			void fork.discard();
+			fork = null;
+		}
 
 		if (fork) {
 			commit_promise = fork.commit();

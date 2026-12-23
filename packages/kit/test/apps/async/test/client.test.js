@@ -1390,4 +1390,132 @@ test.describe('fork', () => {
 		await expect(page).toHaveURL('/fork?key=value');
 		await expect(page.locator('a[href="/fork/1"]')).toBeVisible();
 	});
+
+	test('a page preloaded without a hash shows the hash it is navigated to with', async ({
+		page,
+		app
+	}) => {
+		await page.goto('/fork/address');
+		await app.preloadData('/fork/address/target');
+		await page.getByText('target with hash').click();
+
+		await expect(page).toHaveURL('/fork/address/target#hash');
+		await expect(page.locator('#hash')).toHaveText('hash: #hash');
+
+		await page.getByText('refresh').click();
+		await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+		await expect(page.locator('#hash')).toHaveText('hash: #hash');
+	});
+
+	test('a preloaded page is not affected by updates to the page before it', async ({
+		page,
+		app
+	}) => {
+		await page.goto('/fork/address');
+		await app.preloadData('/fork/address/target');
+		await page.getByText('shallow').click();
+		await page.getByText('target without state').click();
+		await expect(page.locator('#state')).toHaveText('state: {}');
+
+		await page.goto('/fork/address');
+		await app.preloadData('/fork/address/target');
+		await page.getByText('here', { exact: true }).click();
+		await expect(page).toHaveURL('/fork/address#here');
+		await page.getByText('target', { exact: true }).click();
+		await expect(page).toHaveURL('/fork/address/target');
+		await expect(page.locator('#hash')).toHaveText('hash:');
+	});
+
+	test('a preloaded page is rendered again if the page was refreshed since', async ({
+		page,
+		app
+	}) => {
+		await page.goto('/fork/address');
+		await page.getByText('slow refresh').click();
+		await app.preloadData('/fork/address/target');
+		await expect(page.locator('#refreshed')).toHaveText('refreshed');
+		await page.getByText('target', { exact: true }).click();
+		await expect(page).toHaveURL('/fork/address/target');
+		await expect(page.locator('#hash')).toBeVisible();
+	});
+
+	test('a preloaded page is not affected by applyAction in onNavigate', async ({ page, app }) => {
+		await page.goto('/fork/address?apply');
+		await app.preloadData('/fork/address/target');
+		await page.getByText('target', { exact: true }).click();
+		await expect(page.locator('#status')).toHaveText('status: 200');
+	});
+
+	test('preloading the current page does not keep its state', async ({ page, app }) => {
+		await page.goto('/fork/address');
+		await page.getByText('target with state').click();
+		await expect(page.locator('#state')).toHaveText('state: {"message":"hello"}');
+		await app.preloadData('/fork/address/target');
+		await app.goto('/fork/address/target');
+		await expect(page.locator('#state')).toHaveText('state: {}');
+	});
+
+	test('going back to a shallow entry keeps the hash of its page', async ({ page, app }) => {
+		await page.goto('/fork/address');
+		await app.goto('/fork/address/target#original');
+		await page.getByText('shallow').click();
+		await app.goto('/fork/address');
+		await app.preloadData('/fork/address/target#wrong');
+		await page.goBack();
+		await expect(page.locator('#hash')).toHaveText('hash: #original');
+		await page.getByText('refresh').click();
+		await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+		await expect(page.locator('#hash')).toHaveText('hash: #original');
+	});
+
+	test('a preloaded page is used when going back to it', async ({ page, app }) => {
+		await page.goto('/fork/address/target');
+		await app.goto('/fork/address');
+
+		/** @type {string[]} */
+		const logs = [];
+		page.on('console', (message) => {
+			if (message.text() === 'rendered target') logs.push(message.text());
+		});
+
+		await app.preloadData('/fork/address/target');
+		await page.goBack();
+		await expect(page.locator('#hash')).toBeVisible();
+		expect(logs).toHaveLength(1);
+	});
+
+	test('a preloaded page shows the state it is navigated to with', async ({ page, app }) => {
+		await page.goto('/fork/address');
+		await app.preloadData('/fork/address/target');
+		await page.getByText('target with state').click();
+
+		await expect(page).toHaveURL('/fork/address/target');
+		await expect(page.locator('#state')).toHaveText('state: {"message":"hello"}');
+	});
+
+	test('a page that fails to preload does not cause an unhandled rejection', async ({ page }) => {
+		await page.goto('/fork/address');
+		await page.evaluate(() => {
+			// @ts-expect-error
+			window.rejections = [];
+			addEventListener('unhandledrejection', (e) => {
+				// @ts-expect-error
+				window.rejections.push(String(e.reason));
+				e.preventDefault();
+			});
+		});
+
+		let failed = 0;
+		await page.route(/\.(js|svelte)(\?|$)/, (route) => {
+			failed += 1;
+			return route.abort();
+		});
+
+		await page.getByText('target', { exact: true }).hover();
+		await expect.poll(() => failed).toBeGreaterThan(0);
+		await page.waitForTimeout(100);
+
+		// @ts-expect-error
+		expect(await page.evaluate(() => window.rejections)).toEqual([]);
+	});
 });
